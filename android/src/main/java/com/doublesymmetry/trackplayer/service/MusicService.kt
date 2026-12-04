@@ -163,7 +163,51 @@ class MusicService : HeadlessJsMediaService() {
     private var latestOptions: Bundle? = null
     private var commandStarted = false
 
+    // startForegroundService() requires startForeground() within ~10s, otherwise the app crashes with
+    // RemoteServiceException. super.onStartCommand is skipped after the first call (commandStarted),
+    // and Media3 only posts its notification for a non-empty, non-idle session player.
+    @SuppressLint("InlinedApi")
+    private fun ensureForegroundStarted() {
+        // Crash observed on Android 11; Android 8-10 share the same behavior. Android 12+ restricts background starts.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || Build.VERSION.SDK_INT > Build.VERSION_CODES.R) return
+        try {
+            val sessionPlayer = mediaSession.player
+            // IDLE excluded: Media3 may skip the notification then (e.g. after it was dismissed), so use the fallback.
+            if (!sessionPlayer.currentTimeline.isEmpty && sessionPlayer.playbackState != Player.STATE_IDLE) {
+                // Let Media3 post its regular media notification (buttons/metadata) and call startForeground.
+                onUpdateNotification(mediaSession, true)
+                return
+            }
+            // Empty queue or idle player, Media3 may not show a notification: satisfy the contract with a minimal one, then remove it.
+            val nm = getSystemService(NotificationManager::class.java)
+            val channelId = "default_channel_id" // Media3 DefaultMediaNotificationProvider channel
+            if (nm.getNotificationChannel(channelId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        channelId,
+                        // Media3 won't recreate an existing channel, so reuse its own name ("Now playing")
+                        getString(androidx.media3.session.R.string.default_notification_channel_name),
+                        NotificationManager.IMPORTANCE_LOW
+                    )
+                )
+            }
+            val notification = Notification.Builder(this, channelId)
+                .setSmallIcon(applicationInfo.icon)
+                .build()
+            // 1001 = Media3 DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(1001, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(1001, notification)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (e: Exception) {
+            Timber.w(e, "Could not start foreground")
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent != null) ensureForegroundStarted()
         onStartCommandIntentValid = intent != null
         Timber.d("onStartCommand: ${intent?.action}, ${intent?.`package`}")
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
