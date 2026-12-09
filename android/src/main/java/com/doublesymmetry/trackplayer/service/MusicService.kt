@@ -24,6 +24,7 @@ import androidx.media3.common.Rating
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionCommands
@@ -44,6 +45,7 @@ import com.doublesymmetry.trackplayer.module.MusicEvents.Companion.METADATA_PAYL
 import com.doublesymmetry.trackplayer.utils.BundleUtils
 import com.doublesymmetry.trackplayer.utils.BundleUtils.setRating
 import com.doublesymmetry.trackplayer.utils.CoilBitmapLoader
+import com.doublesymmetry.trackplayer.utils.ForegroundSafeNotificationProvider
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
 import com.google.common.collect.ImmutableList
@@ -118,6 +120,11 @@ class MusicService : HeadlessJsMediaService() {
                 )
             )
             .build()
+        setMediaNotificationProvider(
+            ForegroundSafeNotificationProvider(
+                DefaultMediaNotificationProvider.Builder(applicationContext).build()
+            )
+        )
         super.onCreate()
     }
 
