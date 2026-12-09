@@ -13,6 +13,7 @@ import android.provider.Settings
 import android.view.KeyEvent
 import androidx.annotation.MainThread
 import androidx.annotation.OptIn
+import androidx.annotation.RequiresApi
 import androidx.media.utils.MediaConstants
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -48,6 +49,7 @@ import com.doublesymmetry.trackplayer.utils.CoilBitmapLoader
 import com.doublesymmetry.trackplayer.utils.ForegroundSafeNotificationProvider
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
+import com.facebook.soloader.nativeloader.NativeLoader
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -65,6 +67,8 @@ class MusicService : HeadlessJsMediaService() {
     private val scope = MainScope()
     private lateinit var fakePlayer: ExoPlayer
     private lateinit var mediaSession: MediaLibrarySession
+    // MediaSession.isReleased() is not public; Media3 throws if a released session is handed back to it
+    private var sessionReleased = false
     private var progressUpdateJob: Job? = null
     private var sessionCommands: SessionCommands? = null
     private var playerCommands: Player.Commands? = null
@@ -186,34 +190,63 @@ class MusicService : HeadlessJsMediaService() {
                 return
             }
             // Empty queue or idle player, Media3 may not show a notification: satisfy the contract with a minimal one, then remove it.
-            val nm = getSystemService(NotificationManager::class.java)
-            val channelId = "default_channel_id" // Media3 DefaultMediaNotificationProvider channel
-            if (nm.getNotificationChannel(channelId) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(
-                        channelId,
-                        // Media3 won't recreate an existing channel, so reuse its own name ("Now playing")
-                        getString(androidx.media3.session.R.string.default_notification_channel_name),
-                        NotificationManager.IMPORTANCE_LOW
-                    )
-                )
-            }
-            val notification = Notification.Builder(this, channelId)
-                .setSmallIcon(applicationInfo.icon)
-                .build()
-            // 1001 = Media3 DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(1001, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            } else {
-                startForeground(1001, notification)
-            }
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            startAndRemovePlaceholderForeground()
         } catch (e: Exception) {
             Timber.w(e, "Could not start foreground")
         }
     }
 
+    @SuppressLint("InlinedApi")
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun startAndRemovePlaceholderForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val channelId = "default_channel_id" // Media3 DefaultMediaNotificationProvider channel
+        if (nm.getNotificationChannel(channelId) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    channelId,
+                    // Media3 won't recreate an existing channel, so reuse its own name ("Now playing")
+                    getString(androidx.media3.session.R.string.default_notification_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
+        val notification = Notification.Builder(this, channelId)
+            .setSmallIcon(applicationInfo.icon)
+            .build()
+        // 1001 = Media3 DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1001, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(1001, notification)
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    // Satisfy a possible startForegroundService() contract, then stop without touching RN or Media3.
+    private fun stopWithoutHandlingCommand(reason: String, intent: Intent?, startId: Int): Int {
+        Timber.w("$reason, stopping MusicService")
+        if (intent != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                startAndRemovePlaceholderForeground()
+            } catch (e: Exception) {
+                Timber.w(e, "Could not start foreground")
+            }
+        }
+        stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // React Native isn't loaded when the process was started without Application.onCreate
+        // (e.g. restricted mode for backup/restore), so any RN call such as Arguments.createMap crashes.
+        if (!NativeLoader.isInitialized()) {
+            return stopWithoutHandlingCommand("React Native is not initialized", intent, startId)
+        }
+        // A media button intent would make Media3 call addSession() with the released session and throw.
+        if (sessionReleased) {
+            return stopWithoutHandlingCommand("Media session is released", intent, startId)
+        }
         if (intent != null) ensureForegroundStarted()
         onStartCommandIntentValid = intent != null
         Timber.d("onStartCommand: ${intent?.action}, ${intent?.`package`}")
@@ -776,7 +809,8 @@ class MusicService : HeadlessJsMediaService() {
         onUnbind(rootIntent)
         Timber.d("isInitialized = ${::player.isInitialized}, appKilledPlaybackBehavior = $appKilledPlaybackBehavior")
         if (!::player.isInitialized) {
-            mediaSession.release()
+            releaseMediaSession()
+            stopSelf()
             return
         }
 
@@ -787,7 +821,7 @@ class MusicService : HeadlessJsMediaService() {
             }
             AppKilledPlaybackBehavior.STOP_PLAYBACK_AND_REMOVE_NOTIFICATION -> {
                 Timber.d("Killing service - appKilledPlaybackBehavior = $appKilledPlaybackBehavior")
-                mediaSession.release()
+                releaseMediaSession()
                 player.clear()
                 player.stop()
                 // HACK: the service first stops, then starts, then call onTaskRemove. Why system
@@ -839,9 +873,16 @@ class MusicService : HeadlessJsMediaService() {
         return false
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession {
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
         Timber.d("${controllerInfo.packageName}")
-        return mediaSession
+        // Returning null rejects the controller instead of letting Media3 add a released session
+        return if (sessionReleased) null else mediaSession
+    }
+
+    private fun releaseMediaSession() {
+        if (!::mediaSession.isInitialized || sessionReleased) return
+        sessionReleased = true
+        mediaSession.release()
     }
 
     @MainThread
@@ -852,7 +893,7 @@ class MusicService : HeadlessJsMediaService() {
     @MainThread
     override fun onDestroy() {
         // Always release the session, even if player never initialized, else the next onCreate hits "Session ID must be unique"
-        if (::mediaSession.isInitialized) mediaSession.release()
+        releaseMediaSession()
         if (::fakePlayer.isInitialized) fakePlayer.release()
         if (::player.isInitialized) {
             Timber.d("Destroying player")

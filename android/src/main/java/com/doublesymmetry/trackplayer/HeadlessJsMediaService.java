@@ -28,6 +28,7 @@
  import com.facebook.react.ReactInstanceEventListener;
  import com.facebook.react.ReactNativeHost;
  import com.facebook.react.ReactApplication;
+ import com.facebook.soloader.nativeloader.NativeLoader;
  import java.util.Set;
  import java.util.concurrent.CopyOnWriteArraySet;
 
@@ -136,7 +137,8 @@
    public void onDestroy() {
      super.onDestroy();
 
-     ReactContext reactContext = getReactContext();
+     // Skip React cleanup if React Native was never loaded in this process (see MusicService.onStartCommand)
+     ReactContext reactContext = NativeLoader.isInitialized() ? getReactContext() : null;
      if (reactContext != null) {
          HeadlessJsTaskContext headlessJsTaskContext =
                  HeadlessJsTaskContext.getInstance(reactContext);
